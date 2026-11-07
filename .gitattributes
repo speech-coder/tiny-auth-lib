@@ -1,0 +1,5 @@
+# LF in the working tree regardless of any client's core.autocrlf. Git for Windows
+# defaults that to true, and this repository is built and tested from WSL, where a
+# CRLF in a Go file makes gofmt report it and one in a shell script breaks bash.
+# Same rule as xkl-ws and xkl-workshop.
+* text=auto eol=lf
