@@ -27,19 +27,58 @@ type jwkSet struct {
 	Keys []jwk `json:"keys"`
 }
 
-// ParseKeySet reads a JWK Set into the map a Verifier takes. Anything that is not
-// an Ed25519 public key with an id is an error, and so is an empty set or a key id
-// that appears twice: a key set is not something to half read.
+// privateMembers are the members of a JWK that hold private key material. A public
+// key set that has one is a private key about to be shared: refused, not ignored.
+var privateMembers = map[string]bool{"d": true, "p": true, "q": true, "dp": true, "dq": true, "qi": true, "k": true, "oth": true}
+
+// ParseKeySet reads a JWK Set into the map a Verifier takes. It is as strict as a
+// token is: a member is matched by its exact name, once (encoding/json would match
+// "KTY" to "kty" and let the later of two "kid"s win), a key may have only the members
+// of a public Ed25519 key, one with private key material is refused, and so is
+// anything that is not an Ed25519 public key with an id, a key that is a point of
+// small order, an empty set, and a key id that appears twice. A key set is not
+// something to half read.
 func ParseKeySet(data []byte) (map[string]ed25519.PublicKey, error) {
-	var set jwkSet
-	if err := json.Unmarshal(data, &set); err != nil {
+	top, err := strictObject(data)
+	if err != nil {
 		return nil, fmt.Errorf("tinyauth: key set: %w", err)
 	}
-	if len(set.Keys) == 0 {
+	var rawKeys []json.RawMessage
+	if err := json.Unmarshal(top["keys"], &rawKeys); err != nil || len(rawKeys) == 0 {
 		return nil, errors.New("tinyauth: key set has no keys")
 	}
-	out := make(map[string]ed25519.PublicKey, len(set.Keys))
-	for i, k := range set.Keys {
+	out := make(map[string]ed25519.PublicKey, len(rawKeys))
+	for i, rawKey := range rawKeys {
+		members, err := strictObject(rawKey)
+		if err != nil {
+			return nil, fmt.Errorf("tinyauth: key %d: %w", i, err)
+		}
+		var k jwk
+		for name, value := range members {
+			var target *string
+			switch name {
+			case "kty":
+				target = &k.Kty
+			case "crv":
+				target = &k.Crv
+			case "kid":
+				target = &k.Kid
+			case "x":
+				target = &k.X
+			case "use":
+				target = &k.Use
+			case "alg":
+				target = &k.Alg
+			default:
+				if privateMembers[name] {
+					return nil, fmt.Errorf("tinyauth: key %d holds private key material (%q): a key set is public", i, name)
+				}
+				return nil, fmt.Errorf("tinyauth: key %d has a member that is not allowed", i)
+			}
+			if err := json.Unmarshal(value, target); err != nil {
+				return nil, fmt.Errorf("tinyauth: key %d: %q is not a string", i, name)
+			}
+		}
 		switch {
 		case k.Kty != "OKP" || k.Crv != "Ed25519":
 			return nil, fmt.Errorf("tinyauth: key %d is not an Ed25519 key (kty OKP, crv Ed25519)", i)
@@ -56,6 +95,9 @@ func ParseKeySet(data []byte) (map[string]ed25519.PublicKey, error) {
 		x, err := segment(k.X)
 		if err != nil || len(x) != ed25519.PublicKeySize {
 			return nil, fmt.Errorf("tinyauth: key %q is not a 32-byte Ed25519 public key", k.Kid)
+		}
+		if err := checkPublicKey(ed25519.PublicKey(x)); err != nil {
+			return nil, fmt.Errorf("tinyauth: key %q cannot be used: %v", k.Kid, err)
 		}
 		out[k.Kid] = ed25519.PublicKey(x)
 	}
@@ -74,7 +116,7 @@ func MarshalKeySet(keys map[string]ed25519.PublicKey) ([]byte, error) {
 	sort.Strings(ids)
 	var set jwkSet
 	for _, kid := range ids {
-		if !validKeyID(kid) || len(keys[kid]) != ed25519.PublicKeySize {
+		if !validKeyID(kid) || len(keys[kid]) != ed25519.PublicKeySize || checkPublicKey(keys[kid]) != nil {
 			return nil, fmt.Errorf("tinyauth: key %q cannot be written", kid)
 		}
 		set.Keys = append(set.Keys, jwk{Kty: "OKP", Crv: "Ed25519", Kid: kid, X: base64.RawURLEncoding.EncodeToString(keys[kid]), Use: "sig", Alg: algorithm})
