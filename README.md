@@ -64,7 +64,9 @@ name is simply a claim of no meaning here.
 A user id becomes a folder name downstream (`users/<id>/`), and this library is the
 trust boundary, so an id (user or device) is accepted only if it is safe as **one
 path segment on any system**: lowercase ASCII letters and digits with `.` `_` `-`
-inside, beginning and ending with a letter or digit, at most 128 bytes. That rules
+inside, beginning and ending with a letter or digit, at most 128 bytes, and not a
+Windows device name (`con`, `prn`, `aux`, `nul`, `com0`-`com9`, `lpt0`-`lpt9`, with
+or without an extension: Windows treats `con.txt` as the console). That rules
 out `..`, slashes, spaces, bidi and line-separator characters, C1 controls, every
 non-ASCII lookalike, and `Alice` for `alice` (two people on a case-insensitive disk).
 **Whatever issues ids must issue ones of this form** (a UUID is); an id from

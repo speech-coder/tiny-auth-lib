@@ -30,7 +30,7 @@ var (
 
 	// ErrNoKeys: the verifier has no keys (it was not made by NewVerifier). It refuses
 	// everything, which is the right thing for one that cannot verify anything.
-	ErrNoKeys = errors.New("tinyauth: verifier has no keys")
+	ErrNoKeys = errors.New("tinyauth: verifier is not configured (not made by NewVerifier, or no keys)")
 )
 
 // Defaults.
@@ -220,16 +220,29 @@ func NewVerifier(o VerifierOptions) (*Verifier, error) {
 	if v.now == nil {
 		v.now = time.Now
 	}
-	if err := v.ReplaceKeys(o.Keys); err != nil {
+	if err := v.replaceKeys(o.Keys); err != nil {
 		return nil, err
 	}
 	return v, nil
 }
 
+// made says whether v came from NewVerifier: the issuer is required there, so a
+// Verifier that has one has everything else (a clock, the bounds, keys) set too.
+func (v *Verifier) made() bool { return v != nil && v.issuer != "" }
+
 // ReplaceKeys swaps the set of keys, for rotation without a restart. The new set
-// must be usable: at least one key, each of the right size and with a valid id.
-// On an error the old set stays.
+// must be usable: at least one key, each of the right size and with a valid id, none
+// of small order. On an error the old set stays. It is for a Verifier made by
+// NewVerifier: on a zero one, or a nil one, it is an error, because keys alone would
+// leave it without an issuer or a clock.
 func (v *Verifier) ReplaceKeys(keys map[string]ed25519.PublicKey) error {
+	if !v.made() {
+		return errors.New("tinyauth: a verifier takes keys only if NewVerifier made it")
+	}
+	return v.replaceKeys(keys)
+}
+
+func (v *Verifier) replaceKeys(keys map[string]ed25519.PublicKey) error {
 	if len(keys) == 0 {
 		return errors.New("tinyauth: a verifier needs at least one key")
 	}
@@ -259,7 +272,7 @@ func (v *Verifier) Verify(token string) (Identity, error) {
 	// A Verifier that was not made by NewVerifier has no keys. It refuses, as
 	// something that cannot verify must; it does not panic.
 	var keys map[string]ed25519.PublicKey
-	if v != nil {
+	if v.made() {
 		if p := v.keys.Load(); p != nil {
 			keys = *p
 		}
@@ -387,11 +400,13 @@ func segment(s string) ([]byte, error) {
 // name downstream (users/<id>/), and this library is the trust boundary, so an id is
 // accepted only if it is safe as ONE path segment on any system: lowercase ASCII
 // letters and digits with . _ - inside, beginning and ending with a letter or digit,
-// at most 128 bytes. That rules out "..", a slash, a backslash, a space, anything
-// that reads backwards or lies about its length (bidi and line separators, C1
-// controls), every non-ASCII lookalike, and "Alice" for "alice", which would be two
-// people on a case-insensitive disk. Whatever issues ids must issue ones of this
-// form (a UUID is); an id from elsewhere has to be mapped to one first.
+// at most 128 bytes, and not a Windows device name (con, prn, aux, nul, com0-9,
+// lpt0-9), which Windows treats as a device even as a folder name and with an
+// extension. That rules out "..", a slash, a backslash, a space, anything that reads
+// backwards or lies about its length (bidi and line separators, C1 controls), every
+// non-ASCII lookalike, and "Alice" for "alice", which would be two people on a
+// case-insensitive disk. Whatever issues ids must issue ones of this form (a UUID is);
+// an id from elsewhere has to be mapped to one first.
 func validID(s string) error {
 	switch {
 	case s == "":
@@ -409,8 +424,24 @@ func validID(s string) error {
 			return errors.New("not lowercase letters and digits with . _ - inside")
 		}
 	}
+	// A device name is one whatever follows its first dot ("con.txt" is the console).
+	base, _, _ := strings.Cut(s, ".")
+	if reservedNames[base] {
+		return errors.New("a Windows device name")
+	}
 	return nil
 }
+
+// reservedNames are the names Windows reserves for devices, in the lowercase an id
+// is in. (CONIN$ and CONOUT$ have a character an id cannot.)
+var reservedNames = func() map[string]bool {
+	m := map[string]bool{"con": true, "prn": true, "aux": true, "nul": true}
+	for d := '0'; d <= '9'; d++ {
+		m["com"+string(d)] = true
+		m["lpt"+string(d)] = true
+	}
+	return m
+}()
 
 // parseClaims reads the claims by exact name and refuses one that appears twice. A
 // claim that is missing is the zero value, which the checks that follow refuse; a

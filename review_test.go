@@ -340,3 +340,72 @@ func TestOptionsHaveSaneBoundsAndAZeroVerifierFailsClosed(t *testing.T) {
 		}
 	}
 }
+
+// --- Copilot review of PR #1 ---------------------------------------------------------------------------
+
+// Windows treats a device name as a device even as a folder name and even with an
+// extension, so users/con/ or users/nul.txt/ would not be a user's folder there.
+func TestWindowsDeviceNamesAreNotOrdinaryIds(t *testing.T) {
+	r := newRig(t)
+	reserved := []string{"con", "prn", "aux", "nul", "com0", "com1", "com5", "com9", "lpt0", "lpt1", "lpt5", "lpt9",
+		"con.txt", "aux.x.y", "nul.json", "com1.log", "lpt9.a", "prn.", "con.a-b_c"}
+	fine := []string{"console", "com", "com10", "lpt", "lpt10", "xcon", "a.con", "conx.txt", "auxiliary", "nulls", "com1a", "a-con", "con-1", "c0n"}
+	for _, id := range reserved {
+		if id == "prn." { // ends in a dot: refused already, for that
+			continue
+		}
+		if _, err := r.s.Sign(id, "d"); err == nil {
+			t.Errorf("Sign made a token for the device name %q", id)
+		}
+		if _, err := r.v.Verify(forge(t, r.prv, goodHeader(), with(goodClaims(), "sub", id))); !errors.Is(err, ErrClaims) {
+			t.Errorf("user id %q, validly signed: %v", id, err)
+		}
+		if _, err := r.v.Verify(forge(t, r.prv, goodHeader(), with(goodClaims(), "dev", id))); !errors.Is(err, ErrClaims) {
+			t.Errorf("device id %q, validly signed: %v", id, err)
+		}
+	}
+	for _, id := range fine {
+		if _, err := r.s.Sign(id, id); err != nil {
+			t.Errorf("%q was refused: %v", id, err)
+		}
+	}
+}
+
+// ReplaceKeys is public. On a Verifier that NewVerifier did not make it used to
+// succeed, leaving keys but no issuer and no clock: a token signed with a trusted key
+// and with NO issuer then matched the empty issuer and reached a nil function.
+func TestAVerifierNotMadeByNewVerifierCannotBeGivenKeys(t *testing.T) {
+	pub, prv := keyFor("one")
+	keys := map[string]ed25519.PublicKey{"k1": pub}
+	tok := forge(t, prv, goodHeader(), with(goodClaims(), "iss", nil)) // signed by the key, no issuer
+	var zero Verifier
+	if err := zero.ReplaceKeys(keys); err == nil {
+		t.Error("ReplaceKeys succeeded on a zero Verifier")
+	}
+	func() {
+		defer func() {
+			if p := recover(); p != nil {
+				t.Errorf("a token reached a zero Verifier that had been given keys, and it panicked: %v", p)
+			}
+		}()
+		if id, err := zero.Verify(tok); err == nil || !IsRejection(err) {
+			t.Errorf("a zero Verifier that had been given keys: %+v %v", id, err)
+		}
+	}()
+	var nilV *Verifier
+	func() {
+		defer func() {
+			if p := recover(); p != nil {
+				t.Errorf("ReplaceKeys on a nil Verifier panicked: %v", p)
+			}
+		}()
+		if err := nilV.ReplaceKeys(keys); err == nil {
+			t.Error("ReplaceKeys succeeded on a nil Verifier")
+		}
+	}()
+	// And a real one still takes new keys.
+	r := newRig(t)
+	if err := r.v.ReplaceKeys(map[string]ed25519.PublicKey{"k1": r.pub}); err != nil {
+		t.Errorf("ReplaceKeys on a verifier from NewVerifier: %v", err)
+	}
+}
