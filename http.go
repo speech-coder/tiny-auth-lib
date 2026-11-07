@@ -85,7 +85,7 @@ func Middleware(v *Verifier, o MiddlewareOptions) func(http.Handler) http.Handle
 // IsRejection says whether err is one of the reasons a token is refused, as
 // opposed to a bug in the caller.
 func IsRejection(err error) bool {
-	for _, e := range []error{ErrMissing, ErrMalformed, ErrAlgorithm, ErrUnknownKey, ErrSignature, ErrIssuer, ErrClaims, ErrExpired, ErrNotYetValid, ErrLifetime} {
+	for _, e := range []error{ErrMissing, ErrMalformed, ErrAlgorithm, ErrUnknownKey, ErrSignature, ErrIssuer, ErrClaims, ErrExpired, ErrNotYetValid, ErrLifetime, ErrNoKeys} {
 		if errors.Is(err, e) {
 			return true
 		}

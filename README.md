@@ -46,15 +46,32 @@ identity):
    **that key only**, never "whichever fits";
 3. a bad signature — checked **before any claim is read**: nothing in an
    unauthenticated token is used for anything, not even to say what is wrong with it;
-4. another issuer; a user or device id that is missing, over 256 bytes, or holds a
-   control character; no issue or expiry time;
+4. another issuer; a user or device id that is not an **ordinary id** (below); no
+   issue or expiry time;
 5. a token valid for longer than `MaxLifetime` (default 5 minutes) whatever its
    issuer says, so a misconfigured issuer or a stolen key cannot make a token that
    lasts days; one expired or from the future, with a leeway for clock difference
    (default 5 s, either side).
 
 Unknown extra claims are ignored, not refused, so a newer issuer can add to a token
-without breaking the services behind it.
+without breaking the services behind it. The header and the claims are read by
+**exact name, once**: `encoding/json` would let `"SUB"` fill `sub` and the later of
+two `"sub"`s win, so a member that appears twice is refused and a differently-cased
+name is simply a claim of no meaning here.
+
+### Ordinary ids
+
+A user id becomes a folder name downstream (`users/<id>/`), and this library is the
+trust boundary, so an id (user or device) is accepted only if it is safe as **one
+path segment on any system**: lowercase ASCII letters and digits with `.` `_` `-`
+inside, beginning and ending with a letter or digit, at most 128 bytes, and not a
+Windows device name (`con`, `prn`, `aux`, `nul`, `com0`-`com9`, `lpt0`-`lpt9`, with
+or without an extension: Windows treats `con.txt` as the console). That rules
+out `..`, slashes, spaces, bidi and line-separator characters, C1 controls, every
+non-ASCII lookalike, and `Alice` for `alice` (two people on a case-insensitive disk).
+**Whatever issues ids must issue ones of this form** (a UUID is); an id from
+elsewhere (an e-mail address) has to be mapped to one first. `Signer.Sign` refuses
+anything else too.
 
 ## Using it
 
@@ -68,7 +85,7 @@ protected := tinyauth.Middleware(v, tinyauth.MiddlewareOptions{
 })(handler)
 
 // in a handler:
-id, ok := tinyauth.FromContext(r.Context())   // id.UserID, id.DeviceID
+id, ok := tinyauth.FromContext(r.Context())   // id.UserID, id.DeviceID; check ok: the zero Identity has an empty UserID
 ```
 
 The middleware **fails closed**: with no `Public` function everything is protected,
@@ -96,6 +113,20 @@ rotate with no downtime and no restart:
 `ReplaceKeys` swaps the whole set atomically and leaves the old set in place if the
 new one is not usable. The key file is a JWK Set; `MarshalKeySet` writes one.
 
+Keys are checked when they are loaded, not trusted because an operator wrote them:
+each must be a canonically encoded point **on the curve and not of small order**.
+Ed25519 verification in the standard library accepts a public key that is a point of
+small order (the identity, for one), and for such a key a signature of almost all
+zeros is valid for *any* message, so a single mistyped or all-zero key in the file
+would let anyone forge a token for any user. A key set is read as strictly as a token
+(exact member names, none repeated, only the members of a public Ed25519 key; a
+member holding private key material, `d`, is refused, not ignored).
+
+A verifier's `Leeway` is at most a minute and its `MaxLifetime` at most an hour; more
+is an error, because either would silently undo the point of a token that lives a
+minute. `NoLeeway` asks for none. A `Verifier` that was not made by `NewVerifier`, or
+a nil one, has no keys and refuses everything (`ErrNoKeys`); it does not panic.
+
 ## What it does not do
 
 Sessions, login, e-mail, the allow-list and revocation are `tiny-auth-ws`'s. A token
@@ -109,11 +140,19 @@ them: every one-bit change to a token and every truncation of it is refused; the
 RFC 8037 example signature is reproduced, so the Ed25519 is the same as every other
 tool's; tampered, expired, wrong-key, unknown-key, wrong-issuer, algorithm-confusion
 and malformed tokens are each refused. Every security test was also run against a
-**deliberately broken build**: 21 defects were injected one at a time (signature not
+**deliberately broken build**: 37 defects were injected one at a time (signature not
 checked, any algorithm accepted, unknown key id falling back to another key, expiry
 ignored, issuer ignored, lifetime not bounded, loose base64, first of several
 headers used, middleware failing open, everything public by default, keys shared
-with the caller, an empty user id accepted, and more) and each one fails a test.
+with the caller, an empty user id accepted; and, after an independent review, ids
+allowed to hold a slash or a capital, small-order keys accepted on any of three
+paths, a repeated member allowed, claims read the case-insensitive way, private key
+material ignored, no bound on leeway or lifetime, a zero verifier that panics, and
+more) and each one fails a test.
+
+`WithIdentity` is exported so a handler can be tested without a proxy; it means any
+code in the process can put an identity in a context. That is by design, and why the
+only thing a request can do to get one is carry a token that verifies.
 
 [RFC 7515]: https://www.rfc-editor.org/rfc/rfc7515
 [RFC 8037]: https://www.rfc-editor.org/rfc/rfc8037

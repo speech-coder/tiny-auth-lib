@@ -149,10 +149,15 @@ func TestATokenValidForTooLongIsRefusedWhateverTheIssuerSays(t *testing.T) {
 	if _, err := r.v.Verify(tok); err != nil {
 		t.Errorf("exactly the limit: %v", err)
 	}
-	wide, _ := NewVerifier(VerifierOptions{Keys: map[string]ed25519.PublicKey{"k1": r.pub}, Issuer: "tiny-auth-ws", MaxLifetime: 2 * time.Hour, Now: r.clk.now})
+	// The limit can be raised, to the most a verifier may be configured with (an hour,
+	// inclusive); the hour-long token above is exactly that.
+	wide, err := NewVerifier(VerifierOptions{Keys: map[string]ed25519.PublicKey{"k1": r.pub}, Issuer: "tiny-auth-ws", MaxLifetime: MaxAllowedLifetime, Now: r.clk.now})
+	if err != nil {
+		t.Fatal(err)
+	}
 	tok, _ = long.Sign("alice", "laptop")
 	if _, err := wide.Verify(tok); err != nil {
-		t.Errorf("a verifier that allows two hours: %v", err)
+		t.Errorf("a verifier that allows an hour: %v", err)
 	}
 	// An expiry before the issue time, or at it.
 	for _, exp := range []int64{t0.Unix(), t0.Unix() - 10} {

@@ -1,15 +1,16 @@
 package tinyauth
 
 import (
+	"bytes"
 	"crypto/ed25519"
 	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"strings"
 	"sync/atomic"
 	"time"
-	"unicode/utf8"
 )
 
 // Why a token was refused. A caller answers every one of them the same way (the
@@ -26,6 +27,10 @@ var (
 	ErrExpired     = errors.New("tinyauth: token has expired")
 	ErrNotYetValid = errors.New("tinyauth: token is not valid yet")
 	ErrLifetime    = errors.New("tinyauth: token is valid for longer than a token may be")
+
+	// ErrNoKeys: the verifier has no keys (it was not made by NewVerifier). It refuses
+	// everything, which is the right thing for one that cannot verify anything.
+	ErrNoKeys = errors.New("tinyauth: verifier is not configured (not made by NewVerifier, or no keys)")
 )
 
 // Defaults.
@@ -42,11 +47,20 @@ const (
 	// key that is stolen, cannot make a token that lasts for days.
 	DefaultMaxLifetime = 5 * time.Minute
 
+	// NoLeeway, as VerifierOptions.Leeway, asks for none at all (zero means the default).
+	NoLeeway time.Duration = -1
+
+	// MaxLeeway and MaxAllowedLifetime bound what a verifier may be configured with. A
+	// leeway of an hour, or a lifetime of a year, is a way to silently undo the point of
+	// a token that lives a minute, so it is an error and not an option.
+	MaxLeeway          = time.Minute
+	MaxAllowedLifetime = time.Hour
+
 	// maxTokenBytes bounds what is decoded. A token is about 250 bytes.
 	maxTokenBytes = 4096
 
 	// maxIDBytes bounds a user id and a device id.
-	maxIDBytes = 256
+	maxIDBytes = 128
 
 	algorithm = "EdDSA"
 )
@@ -191,6 +205,8 @@ func NewVerifier(o VerifierOptions) (*Verifier, error) {
 		v.leeway = DefaultLeeway
 	case v.leeway < 0:
 		v.leeway = 0
+	case v.leeway > MaxLeeway:
+		return nil, fmt.Errorf("tinyauth: a leeway over %v would undo the point of a short-lived token", MaxLeeway)
 	}
 	if v.maxLifetime == 0 {
 		v.maxLifetime = DefaultMaxLifetime
@@ -198,19 +214,35 @@ func NewVerifier(o VerifierOptions) (*Verifier, error) {
 	if v.maxLifetime < 0 {
 		return nil, errors.New("tinyauth: the longest lifetime cannot be negative")
 	}
+	if v.maxLifetime > MaxAllowedLifetime {
+		return nil, fmt.Errorf("tinyauth: a token lifetime over %v would undo the point of a short-lived token", MaxAllowedLifetime)
+	}
 	if v.now == nil {
 		v.now = time.Now
 	}
-	if err := v.ReplaceKeys(o.Keys); err != nil {
+	if err := v.replaceKeys(o.Keys); err != nil {
 		return nil, err
 	}
 	return v, nil
 }
 
+// made says whether v came from NewVerifier: the issuer is required there, so a
+// Verifier that has one has everything else (a clock, the bounds, keys) set too.
+func (v *Verifier) made() bool { return v != nil && v.issuer != "" }
+
 // ReplaceKeys swaps the set of keys, for rotation without a restart. The new set
-// must be usable: at least one key, each of the right size and with a valid id.
-// On an error the old set stays.
+// must be usable: at least one key, each of the right size and with a valid id, none
+// of small order. On an error the old set stays. It is for a Verifier made by
+// NewVerifier: on a zero one, or a nil one, it is an error, because keys alone would
+// leave it without an issuer or a clock.
 func (v *Verifier) ReplaceKeys(keys map[string]ed25519.PublicKey) error {
+	if !v.made() {
+		return errors.New("tinyauth: a verifier takes keys only if NewVerifier made it")
+	}
+	return v.replaceKeys(keys)
+}
+
+func (v *Verifier) replaceKeys(keys map[string]ed25519.PublicKey) error {
 	if len(keys) == 0 {
 		return errors.New("tinyauth: a verifier needs at least one key")
 	}
@@ -221,6 +253,9 @@ func (v *Verifier) ReplaceKeys(keys map[string]ed25519.PublicKey) error {
 		}
 		if len(k) != ed25519.PublicKeySize {
 			return fmt.Errorf("tinyauth: key %q is not an Ed25519 public key", kid)
+		}
+		if err := checkPublicKey(k); err != nil {
+			return fmt.Errorf("tinyauth: key %q cannot be used: %v", kid, err)
 		}
 		own[kid] = append(ed25519.PublicKey(nil), k...)
 	}
@@ -233,6 +268,17 @@ func (v *Verifier) ReplaceKeys(keys map[string]ed25519.PublicKey) error {
 func (v *Verifier) Verify(token string) (Identity, error) {
 	if token == "" {
 		return Identity{}, ErrMissing
+	}
+	// A Verifier that was not made by NewVerifier has no keys. It refuses, as
+	// something that cannot verify must; it does not panic.
+	var keys map[string]ed25519.PublicKey
+	if v.made() {
+		if p := v.keys.Load(); p != nil {
+			keys = *p
+		}
+	}
+	if len(keys) == 0 {
+		return Identity{}, ErrNoKeys
 	}
 	if len(token) > maxTokenBytes {
 		return Identity{}, fmt.Errorf("%w: too long", ErrMalformed)
@@ -252,7 +298,7 @@ func (v *Verifier) Verify(token string) (Identity, error) {
 	if h.Alg != algorithm {
 		return Identity{}, ErrAlgorithm
 	}
-	key, ok := (*v.keys.Load())[h.Kid]
+	key, ok := keys[h.Kid]
 	if !ok {
 		return Identity{}, ErrUnknownKey
 	}
@@ -269,9 +315,9 @@ func (v *Verifier) Verify(token string) (Identity, error) {
 	if err != nil {
 		return Identity{}, fmt.Errorf("%w: claims: %v", ErrMalformed, err)
 	}
-	var c claims
-	if err := json.Unmarshal(rawClaims, &c); err != nil {
-		return Identity{}, fmt.Errorf("%w: claims: %v", ErrClaims, err)
+	c, err := parseClaims(rawClaims)
+	if err != nil {
+		return Identity{}, err
 	}
 	if c.Issuer != v.issuer {
 		return Identity{}, ErrIssuer
@@ -289,7 +335,7 @@ func (v *Verifier) Verify(token string) (Identity, error) {
 	if life := expires.Sub(issued); life <= 0 || life > v.maxLifetime {
 		return Identity{}, ErrLifetime
 	}
-	now := v.now()
+	now := v.now() // set by NewVerifier; a Verifier that was not made by it has no keys and never gets here
 	switch {
 	case !now.Before(expires.Add(v.leeway)):
 		return Identity{}, ErrExpired
@@ -302,21 +348,32 @@ func (v *Verifier) Verify(token string) (Identity, error) {
 // parseHeader reads the header strictly: alg, kid and typ, and nothing else. A
 // header that names more (jwk, jku, crit, x5u...) is asking the verifier to do
 // something this one does not, and is refused rather than half understood.
+//
+// "Strictly" includes how the JSON is read. encoding/json would match "ALG" to the
+// field "alg" and let the later of two "alg"s win; here a name is matched exactly,
+// and a name that appears twice is refused.
 func parseHeader(raw []byte) (header, error) {
-	var fields map[string]json.RawMessage
-	if err := json.Unmarshal(raw, &fields); err != nil || fields == nil {
-		return header{}, fmt.Errorf("%w: header is not a JSON object", ErrMalformed)
-	}
-	for name := range fields {
-		switch name {
-		case "alg", "kid", "typ":
-		default:
-			return header{}, fmt.Errorf("%w: header has %q", ErrMalformed, name)
-		}
+	fields, err := strictObject(raw)
+	if err != nil {
+		return header{}, fmt.Errorf("%w: header: %v", ErrMalformed, err)
 	}
 	var h header
-	if err := json.Unmarshal(raw, &h); err != nil {
-		return header{}, fmt.Errorf("%w: header: %v", ErrMalformed, err)
+	for name, value := range fields {
+		var target *string
+		switch name {
+		case "alg":
+			target = &h.Alg
+		case "kid":
+			target = &h.Kid
+		case "typ":
+			target = &h.Typ
+		default:
+			// Not the name: it is unauthenticated, and chosen by whoever sent the token.
+			return header{}, fmt.Errorf("%w: header has a member that is not allowed", ErrMalformed)
+		}
+		if err := json.Unmarshal(value, target); err != nil {
+			return header{}, fmt.Errorf("%w: header member is not a string", ErrMalformed)
+		}
 	}
 	if h.Alg == "" {
 		return header{}, fmt.Errorf("%w: header has no alg", ErrMalformed)
@@ -339,25 +396,103 @@ func segment(s string) ([]byte, error) {
 	return base64.RawURLEncoding.Strict().DecodeString(s)
 }
 
-// validID says whether s can be a user id or a device id: something one ordinary
-// string, not empty, not huge, with nothing in it that a log or a path would
-// mistake. What a caller makes of an id (the gateway makes a folder name of it)
-// is its own business and is checked there too.
+// validID says whether s can be a user id or a device id. A user id becomes a folder
+// name downstream (users/<id>/), and this library is the trust boundary, so an id is
+// accepted only if it is safe as ONE path segment on any system: lowercase ASCII
+// letters and digits with . _ - inside, beginning and ending with a letter or digit,
+// at most 128 bytes, and not a Windows device name (con, prn, aux, nul, com0-9,
+// lpt0-9), which Windows treats as a device even as a folder name and with an
+// extension. That rules out "..", a slash, a backslash, a space, anything that reads
+// backwards or lies about its length (bidi and line separators, C1 controls), every
+// non-ASCII lookalike, and "Alice" for "alice", which would be two people on a
+// case-insensitive disk. Whatever issues ids must issue ones of this form (a UUID is);
+// an id from elsewhere has to be mapped to one first.
 func validID(s string) error {
 	switch {
 	case s == "":
 		return errors.New("empty")
 	case len(s) > maxIDBytes:
 		return errors.New("too long")
-	case !utf8.ValidString(s):
-		return errors.New("not UTF-8")
 	}
-	for _, r := range s {
-		if r < 0x20 || r == 0x7f {
-			return errors.New("has a control character")
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		edge := c >= 'a' && c <= 'z' || c >= '0' && c <= '9'
+		switch {
+		case edge:
+		case (c == '.' || c == '_' || c == '-') && i > 0 && i < len(s)-1:
+		default:
+			return errors.New("not lowercase letters and digits with . _ - inside")
 		}
 	}
+	// A device name is one whatever follows its first dot ("con.txt" is the console).
+	base, _, _ := strings.Cut(s, ".")
+	if reservedNames[base] {
+		return errors.New("a Windows device name")
+	}
 	return nil
+}
+
+// reservedNames are the names Windows reserves for devices, in the lowercase an id
+// is in. (CONIN$ and CONOUT$ have a character an id cannot.)
+var reservedNames = func() map[string]bool {
+	m := map[string]bool{"con": true, "prn": true, "aux": true, "nul": true}
+	for d := '0'; d <= '9'; d++ {
+		m["com"+string(d)] = true
+		m["lpt"+string(d)] = true
+	}
+	return m
+}()
+
+// parseClaims reads the claims by exact name and refuses one that appears twice. A
+// claim that is missing is the zero value, which the checks that follow refuse; a
+// name that is not one of ours is ignored whatever its case.
+func parseClaims(raw []byte) (claims, error) {
+	fields, err := strictObject(raw)
+	if err != nil {
+		return claims{}, fmt.Errorf("%w: claims: %v", ErrClaims, err)
+	}
+	var c claims
+	for name, target := range map[string]any{"iss": &c.Issuer, "sub": &c.Subject, "dev": &c.Device, "iat": &c.Issued, "exp": &c.Expires} {
+		if value, ok := fields[name]; ok {
+			if err := json.Unmarshal(value, target); err != nil {
+				return claims{}, fmt.Errorf("%w: claim %s has the wrong type", ErrClaims, name)
+			}
+		}
+	}
+	return c, nil
+}
+
+// strictObject reads one JSON object and nothing after it. A member name that appears
+// twice is an error (encoding/json would keep the last), and names are returned
+// exactly as written, case and all.
+func strictObject(raw []byte) (map[string]json.RawMessage, error) {
+	dec := json.NewDecoder(bytes.NewReader(raw))
+	if t, err := dec.Token(); err != nil || t != json.Delim('{') {
+		return nil, errors.New("not a JSON object")
+	}
+	out := map[string]json.RawMessage{}
+	for dec.More() {
+		t, err := dec.Token()
+		name, ok := t.(string)
+		if err != nil || !ok {
+			return nil, errors.New("not a JSON object")
+		}
+		if _, dup := out[name]; dup {
+			return nil, errors.New("a member appears twice")
+		}
+		var value json.RawMessage
+		if err := dec.Decode(&value); err != nil {
+			return nil, errors.New("not a JSON object")
+		}
+		out[name] = value
+	}
+	if t, err := dec.Token(); err != nil || t != json.Delim('}') {
+		return nil, errors.New("not a JSON object")
+	}
+	if _, err := dec.Token(); err != io.EOF {
+		return nil, errors.New("data after the object")
+	}
+	return out, nil
 }
 
 func validKeyID(s string) bool {

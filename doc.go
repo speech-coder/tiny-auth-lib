@@ -23,9 +23,16 @@
 //     id is one it knows (it tries that key only, never "any key that fits");
 //  3. the signature is valid, BEFORE any claim is looked at: nothing in a token that
 //     has not been authenticated is used for anything;
-//  4. the issuer is the one it expects, the user and device are present and
-//     ordinary, and the times make sense: not expired, not from the future, and
-//     not valid for longer than a token ever should be, whatever its issuer says.
+//  4. the issuer is the one it expects, the user and device are ordinary ids (one
+//     safe path segment: lowercase letters, digits and . _ - inside, at most 128
+//     bytes: a user id becomes a folder name downstream), and the times make sense:
+//     not expired, not from the future, and not valid for longer than a token ever
+//     should be, whatever its issuer says.
+//
+// The header and the claims are read by exact name and each name once, and the keys
+// a verifier trusts are checked when loaded (on the curve, not of small order,
+// which the standard library's Ed25519 does not refuse and for which any signature
+// verifies).
 //
 // Time is injected, so "a minute and a second later" is tested without waiting.
 package tinyauth
