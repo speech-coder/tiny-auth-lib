@@ -156,3 +156,7 @@ only thing a request can do to get one is carry a token that verifies.
 
 [RFC 7515]: https://www.rfc-editor.org/rfc/rfc7515
 [RFC 8037]: https://www.rfc-editor.org/rfc/rfc8037
+
+## License
+
+MIT (`LICENSE`), decided 2026-11-12. The library is permissive on purpose: it is imported by services under different licenses (`tiny-auth-ws` is AGPL-3.0-only; the xkl cloud server is MIT), and a copyleft library here would make every importer copyleft too. See W49 in `xkl-workshop`.
